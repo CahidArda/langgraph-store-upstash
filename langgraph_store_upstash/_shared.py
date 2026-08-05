@@ -1,0 +1,227 @@
+"""Pure-Python helpers shared by the sync and async stores.
+
+Nothing in this module talks to Redis. `UpstashStore` and `AsyncUpstashStore`
+build commands and parse responses using these functions so the key schema,
+encoding, and matching semantics can't drift between the two implementations.
+See DESIGN.md for the schema this implements.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import quote, unquote
+
+from langgraph.store.base import (
+    Item,
+    ListNamespacesOp,
+    MatchCondition,
+    Op,
+    SearchItem,
+    SearchOp,
+)
+
+ITEM_PREFIX = "store:item:"
+ITEM_INDEX_KEY = "store:item_index"
+NAMESPACES_KEY = "store:namespaces"
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def ns_to_text(namespace: tuple[str, ...]) -> str:
+    return ".".join(namespace)
+
+
+def text_to_ns(text: str) -> tuple[str, ...]:
+    return tuple(text.split("."))
+
+
+def item_redis_key(namespace: tuple[str, ...], key: str) -> str:
+    return f"{ITEM_PREFIX}{ns_to_text(namespace)}:{quote(key, safe='')}"
+
+
+def parse_item_redis_key(redis_key: str) -> tuple[str, str]:
+    """Inverse of `item_redis_key`: (namespace_text, key).
+
+    Safe because the key portion is percent-encoded before being appended,
+    so it never contains a raw ':' -- the *last* ':' in the string is always
+    the true namespace/key boundary, even if a namespace label itself
+    contains ':' (only '.' is forbidden in labels, see DESIGN.md).
+    """
+    rest = redis_key[len(ITEM_PREFIX) :]
+    ns_text, key_enc = rest.rsplit(":", 1)
+    return ns_text, unquote(key_enc)
+
+
+def dumps_item(
+    namespace: tuple[str, ...],
+    key: str,
+    value: dict[str, Any],
+    created_at: datetime,
+    updated_at: datetime,
+    ttl_seconds: float | None,
+) -> str:
+    return json.dumps(
+        {
+            "namespace": list(namespace),
+            "key": key,
+            "value": value,
+            "created_at": created_at.isoformat(),
+            "updated_at": updated_at.isoformat(),
+            "ttl_seconds": ttl_seconds,
+        }
+    )
+
+
+def item_from_envelope(raw: str) -> Item:
+    env = json.loads(raw)
+    return Item(
+        namespace=tuple(env["namespace"]),
+        key=env["key"],
+        value=env["value"],
+        created_at=env["created_at"],
+        updated_at=env["updated_at"],
+    )
+
+
+def envelope_ttl_seconds(raw: str) -> float | None:
+    return json.loads(raw).get("ttl_seconds")
+
+
+def lex_bounds(prefix: str) -> tuple[str, str]:
+    """ZRANGEBYLEX bounds matching `prefix` and everything under it.
+
+    This is a pre-filter, not the final answer -- it can also match a
+    sibling like "documents2" when prefix is "documents". Callers must
+    still apply an exact check (tuple-prefix compare, or the ':'-boundary
+    parse in `parse_item_redis_key`) to the results.
+    """
+    return f"[{prefix}", f"[{prefix}\xff"
+
+
+def narrowing_ns_prefix(match_conditions: tuple[MatchCondition, ...] | None) -> str | None:
+    """First literal (pre-wildcard) prefix segment usable to narrow a scan.
+
+    Only narrows the Redis-side ZRANGEBYLEX call for performance; the
+    correctness of the final match still comes from `matches_condition`.
+    Returns None if no condition can narrow the scan (suffix-only, or a
+    prefix condition whose first path segment is already a wildcard) --
+    callers should fall back to a full "-"/"+"  range in that case.
+    """
+    for condition in match_conditions or ():
+        if condition.match_type != "prefix":
+            continue
+        literal: list[str] = []
+        for segment in condition.path:
+            if segment == "*":
+                break
+            literal.append(segment)
+        if literal:
+            return ".".join(literal)
+    return None
+
+
+def segments_match(namespace: tuple[str, ...], pattern: tuple[str, ...], *, from_end: bool) -> bool:
+    if len(namespace) < len(pattern):
+        return False
+    window = namespace[len(namespace) - len(pattern) :] if from_end else namespace[: len(pattern)]
+    return all(p == "*" or p == n for p, n in zip(pattern, window, strict=True))
+
+
+def matches_condition(namespace: tuple[str, ...], condition: MatchCondition) -> bool:
+    return segments_match(namespace, condition.path, from_end=condition.match_type == "suffix")
+
+
+def matches_all_conditions(
+    namespace: tuple[str, ...], match_conditions: tuple[MatchCondition, ...] | None
+) -> bool:
+    return all(matches_condition(namespace, c) for c in (match_conditions or ()))
+
+
+_FILTER_OPS = {
+    "$eq": lambda actual, expected: actual == expected,
+    "$ne": lambda actual, expected: actual != expected,
+    "$gt": lambda actual, expected: actual > expected,
+    "$gte": lambda actual, expected: actual >= expected,
+    "$lt": lambda actual, expected: actual < expected,
+    "$lte": lambda actual, expected: actual <= expected,
+}
+
+
+def matches_filter(value: dict[str, Any], filter: dict[str, Any] | None) -> bool:
+    """One operator per field, per the `SearchOp.filter` docstring examples."""
+    if not filter:
+        return True
+    for field, expected in filter.items():
+        actual = value.get(field)
+        if isinstance(expected, dict) and len(expected) == 1 and next(iter(expected)) in _FILTER_OPS:
+            ((op, operand),) = expected.items()
+            try:
+                if not _FILTER_OPS[op](actual, operand):
+                    return False
+            except TypeError:
+                # e.g. comparing None or mismatched types with $gt/$lt
+                return False
+        elif actual != expected:
+            return False
+    return True
+
+
+def group_ops(ops: list[Op]) -> tuple[dict[type, list[tuple[int, Op]]], int]:
+    grouped: dict[type, list[tuple[int, Op]]] = defaultdict(list)
+    n = 0
+    for idx, op in enumerate(ops):
+        grouped[type(op)].append((idx, op))
+        n += 1
+    return grouped, n
+
+
+def resolve_list_namespaces(
+    candidate_texts: list[str], op: ListNamespacesOp
+) -> list[tuple[str, ...]]:
+    seen: set[tuple[str, ...]] = set()
+    ordered: list[tuple[str, ...]] = []
+    for text in candidate_texts:
+        namespace = text_to_ns(text)
+        if not matches_all_conditions(namespace, op.match_conditions):
+            continue
+        if op.max_depth is not None:
+            namespace = namespace[: op.max_depth]
+        if namespace not in seen:
+            seen.add(namespace)
+            ordered.append(namespace)
+    ordered.sort()
+    return ordered[op.offset : op.offset + op.limit]
+
+
+def resolve_search_items(raws: list[str | None], op: SearchOp) -> list[SearchItem]:
+    prefix = tuple(op.namespace_prefix)
+    plen = len(prefix)
+    candidates: list[dict[str, Any]] = []
+    for raw in raws:
+        if raw is None:
+            continue
+        env = json.loads(raw)
+        namespace = tuple(env["namespace"])
+        if plen and namespace[:plen] != prefix:
+            continue
+        if not matches_filter(env["value"], op.filter):
+            continue
+        candidates.append(env)
+    candidates.sort(key=lambda e: (e["created_at"], e["namespace"], e["key"]))
+    page = candidates[op.offset : op.offset + op.limit]
+    return [
+        SearchItem(
+            namespace=tuple(e["namespace"]),
+            key=e["key"],
+            value=e["value"],
+            created_at=e["created_at"],
+            updated_at=e["updated_at"],
+            score=None,
+        )
+        for e in page
+    ]

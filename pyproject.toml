@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "langgraph-store-upstash"
+version = "0.1.0"
+description = "LangGraph BaseStore implementation backed by Upstash Redis (REST client)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Tal" }]
+keywords = ["langgraph", "langchain", "upstash", "redis", "store", "agents", "memory"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "langgraph-checkpoint>=2.0.0",
+    "upstash-redis>=1.2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.24.0", "ruff>=0.6.0"]
+
+[project.urls]
+Homepage = "https://github.com/Tghez/langgraph-store-upstash"
+Repository = "https://github.com/Tghez/langgraph-store-upstash"
+Issues = "https://github.com/Tghez/langgraph-store-upstash/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["langgraph_store_upstash"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py310"
+lint.select = ["E", "F", "UP", "B", "I"]
+lint.ignore = ["E501"]
