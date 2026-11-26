@@ -7,8 +7,10 @@ serverless/edge runtimes that can't hold a TCP connection open.
 
 See [DESIGN.md](./DESIGN.md) for the Redis key schema and the reasoning
 behind the `batch()`/`abatch()` dispatcher — Upstash's REST client has no
-RediSearch, no vector index, and no automatic JSON serialization, so the
-schema looks different from the official Postgres/Redis-TCP stores.
+RediSearch (`FT.*`) and no automatic JSON serialization, so the schema looks
+different from the official Postgres/Redis-TCP stores. Semantic search is
+optional and uses [Upstash Redis Search](https://upstash.com/docs/redis/search/introduction)
+(see below).
 
 ## Install
 
@@ -52,6 +54,39 @@ from langgraph_store_upstash import UpstashStore
 store = UpstashStore(client=Redis(url=..., token=...))
 ```
 
+### Semantic search
+
+Pass an `index` config to enable `search(query=...)`. It is backed by
+[Upstash Redis Search](https://upstash.com/docs/redis/search/hybrid-search)
+in the same database: the indexed text is stored in a `HYBRID` field and
+Redis Search creates the embeddings server-side, so there is no `embed`
+function, embedding API key, or separate vector database to set up.
+
+```python
+from langgraph_store_upstash import UpstashStore
+
+store = UpstashStore.from_env(index={"fields": ["memory"]})
+store.setup()  # creates the search index once; safe to re-run
+
+store.put(("memories", "user123"), "m1", {"memory": "Will wears earplugs on flights"})
+store.put(("memories", "user123"), "m2", {"memory": "Will likes lasagna"}, index=False)
+
+store.search(("memories",), query="blocking noise on a plane")
+```
+
+- `fields` takes the same JSON paths as LangGraph's `IndexConfig` (default
+  `["$"]`, the whole value). `put(..., index=[...])` overrides them per item
+  and `index=False` skips indexing. `name` sets the index name (default
+  `"langgraph_store"`).
+- Results come back in similarity order with `SearchItem.score` between 0
+  and 1. `filter` is still applied client-side, to the top semantic matches.
+- Only items written while the store has an `index` config are searchable
+  by meaning. New writes take a moment to be indexed.
+- The text of indexed fields and queries is sent to an OpenAI embedding
+  model by Upstash to create the embeddings; leave out fields that must not
+  leave the database. The Free plan allows one search index per database.
+- Without an `index` config, `query` is accepted but ignored, as before.
+
 ## What's implemented
 
 - `get`/`put`/`delete`/`search`/`list_namespaces` (+ async equivalents),
@@ -69,9 +104,9 @@ store = UpstashStore(client=Redis(url=..., token=...))
 
 ## What's not (yet) implemented
 
-- **Semantic search.** `search(..., query=...)` is accepted but ignored —
-  plain Upstash Redis has no vector index (Upstash's Vector product is a
-  separate service/client). `IndexConfig`/embeddings aren't wired up.
+- **Custom embedding functions.** Semantic search always uses Redis
+  Search's server-side embeddings; an `IndexConfig` `embed` function or
+  `dims` is not used.
 - **`created_at` preservation across overwrites.** Every `put()` to an
   existing key currently resets both `created_at` and `updated_at` to the
   time of the write, rather than preserving the original `created_at`.

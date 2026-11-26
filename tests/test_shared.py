@@ -31,19 +31,27 @@ from langgraph.store.base import (
     PutOp,
     SearchOp,
 )
+from upstash_redis.search import QueryResult
 
 from langgraph_store_upstash import UpstashStore
 from langgraph_store_upstash._shared import (
+    ITEM_PREFIX,
     NAMESPACES_KEY,
+    SEARCH_NS_FIELD,
+    SEARCH_TEXT_FIELD,
     dumps_item,
     group_ops,
     item_redis_key,
     matches_filter,
     narrowing_ns_prefix,
+    ns_prefixes,
     parse_item_redis_key,
     resolve_list_namespaces,
     resolve_search_items,
+    resolve_semantic_search_items,
+    search_text_for_put,
     segments_match,
+    semantic_query_args,
     text_to_ns,
     utcnow,
 )
@@ -166,6 +174,65 @@ def test_dumps_item_round_trips_via_json() -> None:
     assert env["ttl_seconds"] == 60.0
 
 
+def test_dumps_item_omits_search_fields_unless_indexed() -> None:
+    now = utcnow()
+    plain = json.loads(dumps_item(("a", "b"), "k", {"x": 1}, now, now, None))
+    assert SEARCH_TEXT_FIELD not in plain and SEARCH_NS_FIELD not in plain
+
+    indexed = json.loads(dumps_item(("a", "b"), "k", {"x": 1}, now, now, None, ["hello"]))
+    assert indexed[SEARCH_TEXT_FIELD] == ["hello"]
+    assert indexed[SEARCH_NS_FIELD] == ["a", "a.b"]
+
+
+def test_ns_prefixes_lists_every_ancestor() -> None:
+    assert ns_prefixes(("docs", "u1", "notes")) == ["docs", "docs.u1", "docs.u1.notes"]
+
+
+def test_search_text_for_put_honors_config_and_per_put_override() -> None:
+    value = {"memory": "likes ai", "meta": {"tag": "x"}}
+    op = PutOp(("docs",), "k", value)
+    assert search_text_for_put(op, None) is None
+    assert search_text_for_put(op, {"fields": ["memory"]}) == ["likes ai"]
+    # Default field "$" indexes the whole value.
+    assert search_text_for_put(op, {}) == [json.dumps(value, sort_keys=True)]
+    # PutOp.index overrides the configured fields, and False opts out.
+    override = PutOp(("docs",), "k", value, index=["meta.tag"])
+    assert search_text_for_put(override, {"fields": ["memory"]}) == ["x"]
+    opt_out = PutOp(("docs",), "k", value, index=False)
+    assert search_text_for_put(opt_out, {"fields": ["memory"]}) is None
+
+
+def test_semantic_query_args_filters_by_namespace_prefix() -> None:
+    op = SearchOp(namespace_prefix=("docs", "u1"), query="ai", limit=5, offset=2)
+    query_filter, limit = semantic_query_args(op)
+    assert query_filter == {
+        "$ann": {
+            "field": SEARCH_TEXT_FIELD,
+            "query": "ai",
+            "filter": {SEARCH_NS_FIELD: {"$eq": "docs.u1"}},
+        }
+    }
+    assert limit == 7  # offset + limit, sliced client-side
+
+    whole_store = SearchOp(namespace_prefix=(), query="ai", filter={"v": 1}, limit=200)
+    query_filter, limit = semantic_query_args(whole_store)
+    assert "filter" not in query_filter["$ann"]
+    assert limit == 1000  # over-fetch for the client-side filter, capped
+
+
+def test_resolve_semantic_search_items_keeps_rank_order_and_scores() -> None:
+    now = utcnow()
+    raws = [
+        dumps_item(("docs",), "best", {"status": "active"}, now, now, None),
+        None,  # deleted after it was indexed
+        dumps_item(("docs",), "archived", {"status": "archived"}, now, now, None),
+        dumps_item(("docs",), "third", {"status": "active"}, now, now, None),
+    ]
+    op = SearchOp(namespace_prefix=("docs",), query="q", filter={"status": "active"})
+    items = resolve_semantic_search_items([0.9, 0.8, 0.7, 0.6], raws, op)
+    assert [(i.key, i.score) for i in items] == [("best", 0.9), ("third", 0.6)]
+
+
 def test_group_ops_preserves_original_index() -> None:
     ops = [GetOp(("a",), "k1"), PutOp(("a",), "k2", {"v": 1}), GetOp(("a",), "k3")]
     grouped, n = group_ops(ops)
@@ -258,11 +325,64 @@ class _FakePipeline:
         return results
 
 
+class _FakeSearch:
+    """Stands in for `redis.search`. "Similarity" is the share of query words
+    found in an item's indexed text -- enough to check the wiring, not a
+    model of real embeddings."""
+
+    def __init__(self, backend: _FakeBackend) -> None:
+        self._backend = backend
+        self.created: list[dict] = []
+
+    def create_index(self, **kwargs: object) -> _FakeSearchIndex:
+        self.created.append(kwargs)
+        return self.index(str(kwargs["name"]))
+
+    def index(self, name: str) -> _FakeSearchIndex:
+        return _FakeSearchIndex(self._backend)
+
+
+class _FakeSearchIndex:
+    def __init__(self, backend: _FakeBackend) -> None:
+        self._backend = backend
+
+    def query(self, *, filter: dict, limit: int, select: dict) -> list[QueryResult]:
+        assert select == {}  # keys and scores only
+        ann = filter["$ann"]
+        ns_filter = ann.get("filter", {}).get(SEARCH_NS_FIELD, {}).get("$eq")
+        words = set(ann["query"].lower().split())
+        hits = []
+        for key, raw in self._backend.strings.items():
+            env = json.loads(raw)
+            if not key.startswith(ITEM_PREFIX) or SEARCH_TEXT_FIELD not in env:
+                continue
+            if ns_filter is not None and ns_filter not in env[SEARCH_NS_FIELD]:
+                continue
+            text = set(" ".join(env[SEARCH_TEXT_FIELD]).lower().split())
+            hits.append(QueryResult(key=key, score=len(words & text) / len(words)))
+        hits.sort(key=lambda h: h.score, reverse=True)
+        return hits[:limit]
+
+
+class _FakeAsyncSearch(_FakeSearch):
+    async def create_index(self, **kwargs: object) -> _FakeSearchIndex:  # type: ignore[override]
+        return super().create_index(**kwargs)
+
+    def index(self, name: str) -> _FakeAsyncSearchIndex:
+        return _FakeAsyncSearchIndex(self._backend)
+
+
+class _FakeAsyncSearchIndex(_FakeSearchIndex):
+    async def query(self, **kwargs: object) -> list[QueryResult]:  # type: ignore[override]
+        return super().query(**kwargs)
+
+
 class FakeRedis:
     """Stands in for `upstash_redis.Redis` -- see module docstring."""
 
     def __init__(self) -> None:
         self._backend = _FakeBackend()
+        self.search = _FakeSearch(self._backend)
 
     def mget(self, *keys: str) -> list[object]:
         return self._backend.dispatch("mget", (keys,))
@@ -281,6 +401,7 @@ class FakeAsyncRedis:
 
     def __init__(self) -> None:
         self._backend = _FakeBackend()
+        self.search = _FakeAsyncSearch(self._backend)
 
     async def mget(self, *keys: str) -> list[object]:
         return self._backend.dispatch("mget", (keys,))
@@ -445,3 +566,52 @@ def test_ttl_put_maps_to_set_with_ex_and_refresh_on_get() -> None:
     # still return the item.
     item = store.get(("docs", "u1"), "k1")
     assert item is not None and item.value == {"v": 1}
+
+
+def test_setup_creates_search_index_only_when_configured() -> None:
+    plain = UpstashStore(client=FakeRedis())
+    plain.setup()
+    assert plain._redis.search.created == []
+
+    store = UpstashStore(client=FakeRedis(), index={"fields": ["memory"]})
+    store.setup()
+    (created,) = store._redis.search.created
+    assert created["name"] == "langgraph_store"
+    assert created["data_type"] == "STRING"
+    assert created["prefixes"] == ITEM_PREFIX
+    assert created["schema"] == {SEARCH_TEXT_FIELD: "HYBRID", SEARCH_NS_FIELD: "KEYWORD"}
+    assert created["exists_ok"] is True
+
+
+def test_semantic_search_ranks_by_score_within_namespace_prefix() -> None:
+    store = UpstashStore(client=FakeRedis(), index={"fields": ["memory"]})
+    store.put(("docs", "u1"), "ai", {"memory": "Will likes ai and robots"})
+    store.put(("docs", "u1"), "food", {"memory": "Will likes pizza"})
+    store.put(("docs", "u1"), "skip", {"memory": "ai robots"}, index=False)
+    store.put(("docs2", "u1"), "sibling", {"memory": "ai robots"})
+
+    results = store.search(("docs",), query="ai robots")
+    assert [item.key for item in results] == ["ai", "food"]
+    assert results[0].score == 1.0
+    assert results[0].value == {"memory": "Will likes ai and robots"}
+
+
+def test_search_without_index_config_ignores_query() -> None:
+    store = UpstashStore(client=FakeRedis())
+    store.put(("docs",), "a", {"memory": "ai"})
+    results = store.search(("docs",), query="anything")
+    assert [(item.key, item.score) for item in results] == [("a", None)]
+
+
+async def test_async_semantic_search_applies_filter_and_paging() -> None:
+    store = AsyncUpstashStore(client=FakeAsyncRedis(), index={"fields": ["memory"]})
+    await store.asetup()
+    await store.aput(("docs",), "a", {"memory": "ai robots", "status": "active"})
+    await store.aput(("docs",), "b", {"memory": "ai", "status": "active"})
+    await store.aput(("docs",), "c", {"memory": "ai robots", "status": "archived"})
+
+    results = await store.asearch(
+        ("docs",), query="ai robots", filter={"status": "active"}, limit=1, offset=1
+    )
+    assert [item.key for item in results] == ["b"]
+    assert store._redis.search.created[0]["name"] == "langgraph_store"

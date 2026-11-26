@@ -160,12 +160,35 @@ no wildcards, no suffix option) — simpler than `list_namespaces`:
 - otherwise → same `ZRANGEBYLEX` pre-filter + `startswith(prefix + ".")`
   exact check used for `list_namespaces`' prefix condition.
 
+## Semantic `query` search (Upstash Redis Search)
+
+Enabled by passing `index=UpstashIndexConfig(...)`. `setup()` creates one
+Redis Search index over the existing item keys:
+
+```
+SEARCH.CREATE langgraph_store ON STRING PREFIX 1 store:item: EXISTSOK
+  SCHEMA search_text HYBRID ns_prefixes KEYWORD
+```
+
+- The item envelope is already a JSON string, so a `STRING` index reads it
+  directly and stays in sync on every `SET`/`DEL`/expiry; no extra keys.
+- On `PutOp`, the texts at the configured `fields` (LangGraph's
+  `get_text_at_path`) go into `search_text`, and every namespace prefix
+  (`["docs", "docs.u1"]`) into `ns_prefixes`. Items without `search_text`
+  (`index=False`, or written without an index config) are not in the
+  semantic results.
+- `search_text` is a `HYBRID` field: Redis Search embeds it server-side.
+- A `SearchOp` with `query` runs
+  `SEARCH.QUERY langgraph_store '{"$ann": {"field": "search_text", "query": ..., "filter": {"ns_prefixes": {"$eq": "<prefix>"}}}}' LIMIT n NOCONTENT`
+  and then reuses the Phase B `MGET` for the returned keys, keeping the
+  similarity order and scores. `$ann` paging is approximate, so it asks for
+  `offset + limit` results and slices client-side. `filter` stays
+  client-side, so with a filter it over-fetches (×10, capped at 1000).
+
 ## Deferred / out of scope for this doc
 
-- **Semantic `query` search** (`IndexConfig` + embeddings): would need
-  brute-force cosine similarity over stored embedding vectors, similar to
-  `InMemoryStore`, since plain Upstash Redis has no vector index (Upstash's
-  Vector product is a separate service/client). Not designed here.
+- **Custom embedding functions** (`IndexConfig.embed`/`dims`): semantic
+  search uses Redis Search's server-side embeddings only.
 - **Reverse-namespace index** for `ZRANGEBYLEX`-accelerated suffix queries —
   noted above as a possible follow-up if suffix `list_namespaces` calls
   turn out to be hot.

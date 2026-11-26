@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "langgraph-checkpoint>=2.0.0",
-    "upstash-redis>=1.2.0",
+    "upstash-redis>=1.9.0",
 ]
 
 [project.optional-dependencies]

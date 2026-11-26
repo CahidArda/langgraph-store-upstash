@@ -22,9 +22,11 @@ from langgraph.store.base import (
 from upstash_redis.asyncio import Redis as AsyncRedis
 
 from langgraph_store_upstash._shared import (
+    DEFAULT_SEARCH_INDEX_NAME,
     ITEM_INDEX_KEY,
     ITEM_PREFIX,
     NAMESPACES_KEY,
+    UpstashIndexConfig,
     dumps_item,
     envelope_ttl_seconds,
     group_ops,
@@ -36,6 +38,10 @@ from langgraph_store_upstash._shared import (
     parse_item_redis_key,
     resolve_list_namespaces,
     resolve_search_items,
+    resolve_semantic_search_items,
+    search_index_schema,
+    search_text_for_put,
+    semantic_query_args,
     text_to_ns,
     utcnow,
 )
@@ -54,6 +60,7 @@ class AsyncUpstashStore(BaseStore):
         *,
         url: str | None = None,
         token: str | None = None,
+        index: UpstashIndexConfig | None = None,
     ) -> None:
         if client is not None:
             self._redis = client
@@ -61,10 +68,28 @@ class AsyncUpstashStore(BaseStore):
             self._redis = AsyncRedis(url=url, token=token)
         else:
             raise ValueError("Provide either `client`, or both `url` and `token`.")
+        self.index_config = index
+        self._search_index_name = (index or {}).get("name") or DEFAULT_SEARCH_INDEX_NAME
 
     @classmethod
-    def from_env(cls) -> AsyncUpstashStore:
-        return cls(client=AsyncRedis.from_env())
+    def from_env(cls, *, index: UpstashIndexConfig | None = None) -> AsyncUpstashStore:
+        return cls(client=AsyncRedis.from_env(), index=index)
+
+    async def asetup(self) -> None:
+        """Create the Redis Search index used by `search(query=...)`.
+
+        Run once, e.g. from a deploy script. Safe to re-run: an identical
+        existing index is kept. A no-op when the store has no `index` config.
+        """
+        if self.index_config is None:
+            return
+        await self._redis.search.create_index(
+            name=self._search_index_name,
+            data_type="STRING",
+            prefixes=ITEM_PREFIX,
+            schema=search_index_schema(),
+            exists_ok=True,
+        )
 
     def batch(self, ops: Iterable[Op]) -> list[Result]:
         raise NotImplementedError(
@@ -102,7 +127,15 @@ class AsyncUpstashStore(BaseStore):
             else:
                 now = utcnow()
                 ttl_seconds = op.ttl * 60 if op.ttl is not None else None
-                envelope = dumps_item(op.namespace, op.key, op.value, now, now, ttl_seconds)
+                envelope = dumps_item(
+                    op.namespace,
+                    op.key,
+                    op.value,
+                    now,
+                    now,
+                    ttl_seconds,
+                    search_text_for_put(op, self.index_config),
+                )
                 if ttl_seconds is not None:
                     pipe.set(item_key, envelope, ex=int(ttl_seconds))
                 else:
@@ -113,7 +146,13 @@ class AsyncUpstashStore(BaseStore):
                 pipe.zadd(NAMESPACES_KEY, {ns_to_text(op.namespace): 0})
                 plan.append(("noop", None))
 
+        semantic_ops = [
+            (idx, op) for idx, op in search_ops if op.query and self.index_config is not None
+        ]
+        semantic_idx = {idx for idx, _ in semantic_ops}
         for idx, op in search_ops:
+            if idx in semantic_idx:
+                continue  # resolved through Redis Search in Phase B
             if op.namespace_prefix:
                 lo, hi = lex_bounds(f"{ITEM_PREFIX}{ns_to_text(op.namespace_prefix)}")
             else:
@@ -159,7 +198,18 @@ class AsyncUpstashStore(BaseStore):
                 list_pages[ref] = page
                 namespaces_to_verify.update(ns_to_text(ns) for ns in page)
 
-        # --- Phase B: fetch every SEARCH op's candidate items in one MGET.
+        # --- Phase B: run semantic SEARCH ops against the Redis Search
+        # index (keys and similarity scores only), then fetch every SEARCH
+        # op's candidate items in one MGET.
+        semantic_scores: dict[int, list[float]] = {}
+        if semantic_ops:
+            search_index = self._redis.search.index(self._search_index_name)
+            for idx, op in semantic_ops:
+                query_filter, limit = semantic_query_args(op)
+                hits = await search_index.query(filter=query_filter, limit=limit, select={})
+                search_candidate_keys[idx] = [hit.key for hit in hits or []]
+                semantic_scores[idx] = [hit.score for hit in hits or []]
+
         if search_ops:
             all_keys: list[str] = []
             key_ranges: dict[int, tuple[int, int]] = {}
@@ -172,7 +222,12 @@ class AsyncUpstashStore(BaseStore):
             raws = await self._redis.mget(*all_keys) if all_keys else []
             for idx, op in search_ops:
                 start, end = key_ranges[idx]
-                results[idx] = resolve_search_items(raws[start:end], op)
+                if idx in semantic_scores:
+                    results[idx] = resolve_semantic_search_items(
+                        semantic_scores[idx], raws[start:end], op
+                    )
+                else:
+                    results[idx] = resolve_search_items(raws[start:end], op)
 
         # --- Phase C: refresh TTLs for GetOp hits that asked for it, and
         # fetch store:item_index's candidate item keys for every namespace

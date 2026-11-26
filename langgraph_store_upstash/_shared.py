@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import quote, unquote
 
 from langgraph.store.base import (
@@ -19,13 +19,39 @@ from langgraph.store.base import (
     ListNamespacesOp,
     MatchCondition,
     Op,
+    PutOp,
     SearchItem,
     SearchOp,
+    get_text_at_path,
 )
 
 ITEM_PREFIX = "store:item:"
 ITEM_INDEX_KEY = "store:item_index"
 NAMESPACES_KEY = "store:namespaces"
+
+# Redis Search index used for semantic `search(query=...)`. See DESIGN.md.
+DEFAULT_SEARCH_INDEX_NAME = "langgraph_store"
+SEARCH_TEXT_FIELD = "search_text"
+SEARCH_NS_FIELD = "ns_prefixes"
+# `SEARCH.QUERY` accepts LIMIT 1..1000.
+MAX_SEARCH_LIMIT = 1000
+# With a `filter`, more semantic matches are fetched than requested, since
+# the filter is applied client-side after the `$ann` query.
+FILTER_OVERFETCH = 10
+
+
+class UpstashIndexConfig(TypedDict, total=False):
+    """Enables semantic `search(query=...)` through Upstash Redis Search.
+
+    Unlike LangGraph's `IndexConfig`, there is no `embed` or `dims`: Redis
+    Search creates the embeddings server-side from the indexed text.
+    """
+
+    fields: list[str] | None
+    """JSON paths in each item's value to index. Defaults to `["$"]`, the whole value."""
+
+    name: str
+    """Name of the Redis Search index. Defaults to `"langgraph_store"`."""
 
 
 def utcnow() -> datetime:
@@ -64,17 +90,80 @@ def dumps_item(
     created_at: datetime,
     updated_at: datetime,
     ttl_seconds: float | None,
+    search_text: list[str] | None = None,
 ) -> str:
-    return json.dumps(
-        {
-            "namespace": list(namespace),
-            "key": key,
-            "value": value,
-            "created_at": created_at.isoformat(),
-            "updated_at": updated_at.isoformat(),
-            "ttl_seconds": ttl_seconds,
-        }
-    )
+    envelope: dict[str, Any] = {
+        "namespace": list(namespace),
+        "key": key,
+        "value": value,
+        "created_at": created_at.isoformat(),
+        "updated_at": updated_at.isoformat(),
+        "ttl_seconds": ttl_seconds,
+    }
+    if search_text:
+        # Only read by the Redis Search index, never by `item_from_envelope`.
+        envelope[SEARCH_TEXT_FIELD] = search_text
+        envelope[SEARCH_NS_FIELD] = ns_prefixes(namespace)
+    return json.dumps(envelope)
+
+
+def ns_prefixes(namespace: tuple[str, ...]) -> list[str]:
+    """Every prefix of `namespace` as text, e.g. ["docs", "docs.u1"].
+
+    Stored as a multi-value KEYWORD field so a single `$eq` filter restricts
+    a semantic search to a namespace prefix.
+    """
+    return [ns_to_text(namespace[: i + 1]) for i in range(len(namespace))]
+
+
+def search_index_schema() -> dict[str, str]:
+    return {SEARCH_TEXT_FIELD: "HYBRID", SEARCH_NS_FIELD: "KEYWORD"}
+
+
+def search_text_for_put(op: PutOp, index_config: UpstashIndexConfig | None) -> list[str] | None:
+    """Texts to index for semantic search, or None if this item isn't indexed."""
+    if index_config is None or op.value is None or op.index is False:
+        return None
+    paths = op.index if op.index is not None else (index_config.get("fields") or ["$"])
+    texts: list[str] = []
+    for path in paths:
+        texts.extend(t for t in get_text_at_path(op.value, path) if t)
+    return texts or None
+
+
+def semantic_query_args(op: SearchOp) -> tuple[dict[str, Any], int]:
+    """`SEARCH.QUERY` filter and limit for a SearchOp with a `query`."""
+    ann: dict[str, Any] = {"field": SEARCH_TEXT_FIELD, "query": op.query}
+    if op.namespace_prefix:
+        ann["filter"] = {SEARCH_NS_FIELD: {"$eq": ns_to_text(op.namespace_prefix)}}
+    wanted = op.offset + op.limit
+    if op.filter:
+        wanted *= FILTER_OVERFETCH
+    return {"$ann": ann}, max(1, min(MAX_SEARCH_LIMIT, wanted))
+
+
+def resolve_semantic_search_items(
+    scores: list[float], raws: list[str | None], op: SearchOp
+) -> list[SearchItem]:
+    """Build results in the similarity order returned by Redis Search."""
+    items: list[SearchItem] = []
+    for score, raw in zip(scores, raws, strict=True):
+        if raw is None:
+            continue  # deleted or expired since it was indexed
+        env = json.loads(raw)
+        if not matches_filter(env["value"], op.filter):
+            continue
+        items.append(
+            SearchItem(
+                namespace=tuple(env["namespace"]),
+                key=env["key"],
+                value=env["value"],
+                created_at=env["created_at"],
+                updated_at=env["updated_at"],
+                score=score,
+            )
+        )
+    return items[op.offset : op.offset + op.limit]
 
 
 def item_from_envelope(raw: str) -> Item:

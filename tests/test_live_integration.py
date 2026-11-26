@@ -137,3 +137,29 @@ async def test_async_put_get_roundtrip(async_store) -> None:
 
     await async_store.adelete(namespace, "report1")
     assert await async_store.aget(namespace, "report1") is None
+
+
+def test_semantic_search_through_redis_search() -> None:
+    from langgraph_store_upstash import UpstashStore
+
+    index_name = f"test-{uuid.uuid4().hex[:8]}"
+    store = UpstashStore(
+        url=UPSTASH_REDIS_REST_URL,
+        token=UPSTASH_REDIS_REST_TOKEN,
+        index={"fields": ["memory"], "name": index_name},
+    )
+    store.setup()
+    search_index = store._redis.search.index(index_name)
+    namespace = _ns("memories")
+    try:
+        store.put(namespace, "flight", {"memory": "Will wears earplugs on long flights"})
+        store.put(namespace, "food", {"memory": "Will's favourite dish is lasagna"})
+        search_index.wait_indexing()
+
+        results = store.search(namespace, query="blocking noise on a plane", limit=2)
+        assert [item.key for item in results][0] == "flight"
+        assert all(item.score is not None for item in results)
+    finally:
+        for key in ("flight", "food"):
+            store.delete(namespace, key)
+        search_index.drop()
