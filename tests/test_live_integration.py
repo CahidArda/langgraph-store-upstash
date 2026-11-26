@@ -139,6 +139,18 @@ async def test_async_put_get_roundtrip(async_store) -> None:
     assert await async_store.aget(namespace, "report1") is None
 
 
+def test_semantic_search_without_setup_raises() -> None:
+    from langgraph_store_upstash import UpstashStore
+
+    store = UpstashStore(
+        url=UPSTASH_REDIS_REST_URL,
+        token=UPSTASH_REDIS_REST_TOKEN,
+        index={"fields": ["memory"], "name": f"test-missing-{uuid.uuid4().hex[:8]}"},
+    )
+    with pytest.raises(RuntimeError, match=r"setup\(\)"):
+        store.search(_ns("memories"), query="anything")
+
+
 def test_semantic_search_through_redis_search() -> None:
     from langgraph_store_upstash import UpstashStore
 
@@ -159,6 +171,8 @@ def test_semantic_search_through_redis_search() -> None:
         results = store.search(namespace, query="blocking noise on a plane", limit=2)
         assert [item.key for item in results][0] == "flight"
         assert all(item.score is not None for item in results)
+        # Zero hits on an existing index is an empty result, not an error.
+        assert store.search(_ns("empty"), query="blocking noise on a plane") == []
     finally:
         for key in ("flight", "food"):
             store.delete(namespace, key)

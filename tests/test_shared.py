@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from langgraph.store.base import (
     GetOp,
     ListNamespacesOp,
@@ -250,6 +251,7 @@ class _FakeBackend:
     def __init__(self) -> None:
         self.strings: dict[str, str] = {}
         self.zsets: dict[str, dict[str, float]] = {}
+        self.search_indexes: set[str] = set()
 
     def dispatch(self, cmd: str, args: tuple) -> object:
         if cmd == "mget":
@@ -336,18 +338,26 @@ class _FakeSearch:
 
     def create_index(self, **kwargs: object) -> _FakeSearchIndex:
         self.created.append(kwargs)
+        self._backend.search_indexes.add(str(kwargs["name"]))
         return self.index(str(kwargs["name"]))
 
     def index(self, name: str) -> _FakeSearchIndex:
-        return _FakeSearchIndex(self._backend)
+        return _FakeSearchIndex(self._backend, name)
 
 
 class _FakeSearchIndex:
-    def __init__(self, backend: _FakeBackend) -> None:
+    def __init__(self, backend: _FakeBackend, name: str) -> None:
         self._backend = backend
+        self._name = name
+
+    def describe(self) -> dict | None:
+        # Like upstash-redis: None for a missing index.
+        return {"name": self._name} if self._name in self._backend.search_indexes else None
 
     def query(self, *, filter: dict, limit: int, select: dict) -> list[QueryResult]:
         assert select == {}  # keys and scores only
+        if self._name not in self._backend.search_indexes:
+            return []  # upstash-redis formats the missing index's null as []
         ann = filter["$ann"]
         ns_filter = ann.get("filter", {}).get(SEARCH_NS_FIELD, {}).get("$eq")
         words = set(ann["query"].lower().split())
@@ -369,10 +379,13 @@ class _FakeAsyncSearch(_FakeSearch):
         return super().create_index(**kwargs)
 
     def index(self, name: str) -> _FakeAsyncSearchIndex:
-        return _FakeAsyncSearchIndex(self._backend)
+        return _FakeAsyncSearchIndex(self._backend, name)
 
 
 class _FakeAsyncSearchIndex(_FakeSearchIndex):
+    async def describe(self) -> dict | None:  # type: ignore[override]
+        return super().describe()
+
     async def query(self, **kwargs: object) -> list[QueryResult]:  # type: ignore[override]
         return super().query(**kwargs)
 
@@ -585,6 +598,7 @@ def test_setup_creates_search_index_only_when_configured() -> None:
 
 def test_semantic_search_ranks_by_score_within_namespace_prefix() -> None:
     store = UpstashStore(client=FakeRedis(), index={"fields": ["memory"]})
+    store.setup()
     store.put(("docs", "u1"), "ai", {"memory": "Will likes ai and robots"})
     store.put(("docs", "u1"), "food", {"memory": "Will likes pizza"})
     store.put(("docs", "u1"), "skip", {"memory": "ai robots"}, index=False)
@@ -596,6 +610,23 @@ def test_semantic_search_ranks_by_score_within_namespace_prefix() -> None:
     assert results[0].value == {"memory": "Will likes ai and robots"}
 
 
+def test_semantic_search_without_setup_raises() -> None:
+    store = UpstashStore(client=FakeRedis(), index={"fields": ["memory"]})
+    store.put(("docs",), "a", {"memory": "ai"})
+    with pytest.raises(RuntimeError, match=r"setup\(\)"):
+        store.search(("docs",), query="ai")
+
+    store.setup()
+    assert [item.key for item in store.search(("docs",), query="ai")] == ["a"]
+    assert store.search(("other",), query="ai") == []  # zero hits, index exists
+
+
+async def test_async_semantic_search_without_setup_raises() -> None:
+    store = AsyncUpstashStore(client=FakeAsyncRedis(), index={"fields": ["memory"]})
+    with pytest.raises(RuntimeError, match=r"setup\(\)"):
+        await store.asearch(("docs",), query="ai")
+
+
 def test_search_without_index_config_ignores_query() -> None:
     store = UpstashStore(client=FakeRedis())
     store.put(("docs",), "a", {"memory": "ai"})
@@ -605,7 +636,7 @@ def test_search_without_index_config_ignores_query() -> None:
 
 async def test_async_semantic_search_applies_filter_and_paging() -> None:
     store = AsyncUpstashStore(client=FakeAsyncRedis(), index={"fields": ["memory"]})
-    await store.asetup()
+    await store.setup()
     await store.aput(("docs",), "a", {"memory": "ai robots", "status": "active"})
     await store.aput(("docs",), "b", {"memory": "ai", "status": "active"})
     await store.aput(("docs",), "c", {"memory": "ai robots", "status": "archived"})

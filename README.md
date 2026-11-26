@@ -63,20 +63,30 @@ Redis Search creates the embeddings server-side, so there is no `embed`
 function, embedding API key, or separate vector database to set up.
 
 ```python
+from upstash_redis import Redis
 from langgraph_store_upstash import UpstashStore
 
-store = UpstashStore.from_env(index={"fields": ["memory"]})
-store.setup()  # creates the search index once; safe to re-run
+redis = Redis.from_env()
+store = UpstashStore(client=redis, index={"fields": ["memory"]})
+store.setup()  # required once before search(query=...); safe to re-run
 
 store.put(("memories", "user123"), "m1", {"memory": "Will wears earplugs on flights"})
 store.put(("memories", "user123"), "m2", {"memory": "Will likes lasagna"}, index=False)
 
-store.search(("memories",), query="blocking noise on a plane")
+# New writes are indexed asynchronously; wait before searching right after a put.
+redis.search.index("langgraph_store").wait_indexing()
+
+print(store.search(("memories",), query="blocking noise on a plane"))
 ```
 
-- `fields` takes the same JSON paths as LangGraph's `IndexConfig` (default
-  `["$"]`, the whole value). `put(..., index=[...])` overrides them per item
-  and `index=False` skips indexing. `name` sets the index name (default
+- `setup()` (`await store.setup()` on `AsyncUpstashStore`) creates the
+  index and is required: with an `index` config, `search(query=...)` raises
+  until it has been run.
+- `fields` takes JSON paths like LangGraph's `IndexConfig` (default `["$"]`,
+  the whole value). The texts at all listed paths are embedded together as
+  one document per item, rather than one embedding per path.
+  `put(..., index=[...])` overrides them per item and `index=False` skips
+  indexing. `name` sets the index name (default
   `"langgraph_store"`).
 - Results come back in similarity order with `SearchItem.score` between 0
   and 1. `filter` is still applied client-side, to the top semantic matches.

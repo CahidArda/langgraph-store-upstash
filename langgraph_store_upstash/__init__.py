@@ -33,6 +33,7 @@ from langgraph_store_upstash._shared import (
     item_from_envelope,
     item_redis_key,
     lex_bounds,
+    missing_search_index_error,
     narrowing_ns_prefix,
     ns_to_text,
     parse_item_redis_key,
@@ -85,8 +86,10 @@ class UpstashStore(BaseStore):
     def setup(self) -> None:
         """Create the Redis Search index used by `search(query=...)`.
 
-        Run once, e.g. from a deploy script. Safe to re-run: an identical
-        existing index is kept. A no-op when the store has no `index` config.
+        Required before `search(query=...)` when the store has an `index`
+        config; until then it raises. Run once, e.g. from a deploy script.
+        Safe to re-run: an identical existing index is kept. A no-op when the
+        store has no `index` config.
         """
         if self.index_config is None:
             return
@@ -212,9 +215,13 @@ class UpstashStore(BaseStore):
             search_index = self._redis.search.index(self._search_index_name)
             for idx, op in semantic_ops:
                 query_filter, limit = semantic_query_args(op)
-                hits = search_index.query(filter=query_filter, limit=limit, select={})
-                search_candidate_keys[idx] = [hit.key for hit in hits or []]
-                semantic_scores[idx] = [hit.score for hit in hits or []]
+                hits = search_index.query(filter=query_filter, limit=limit, select={}) or []
+                # The client returns [] both for zero hits and for a missing
+                # index; only the latter has no description.
+                if not hits and search_index.describe() is None:
+                    raise missing_search_index_error(self._search_index_name)
+                search_candidate_keys[idx] = [hit.key for hit in hits]
+                semantic_scores[idx] = [hit.score for hit in hits]
 
         if search_ops:
             all_keys: list[str] = []

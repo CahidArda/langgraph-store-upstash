@@ -44,11 +44,17 @@ class UpstashIndexConfig(TypedDict, total=False):
     """Enables semantic `search(query=...)` through Upstash Redis Search.
 
     Unlike LangGraph's `IndexConfig`, there is no `embed` or `dims`: Redis
-    Search creates the embeddings server-side from the indexed text.
+    Search creates the embeddings server-side from the indexed text. Call the
+    store's `setup()` once to create the index; `search(query=...)` raises
+    until it exists.
     """
 
     fields: list[str] | None
-    """JSON paths in each item's value to index. Defaults to `["$"]`, the whole value."""
+    """JSON paths in each item's value to index. Defaults to `["$"]`, the whole value.
+
+    The texts at all listed paths are embedded together as one document per
+    item, unlike LangGraph's `IndexConfig`, which embeds each path separately.
+    """
 
     name: str
     """Name of the Redis Search index. Defaults to `"langgraph_store"`."""
@@ -153,17 +159,26 @@ def resolve_semantic_search_items(
         env = json.loads(raw)
         if not matches_filter(env["value"], op.filter):
             continue
-        items.append(
-            SearchItem(
-                namespace=tuple(env["namespace"]),
-                key=env["key"],
-                value=env["value"],
-                created_at=env["created_at"],
-                updated_at=env["updated_at"],
-                score=score,
-            )
-        )
+        items.append(search_item_from_envelope(env, score))
     return items[op.offset : op.offset + op.limit]
+
+
+def search_item_from_envelope(env: dict[str, Any], score: float | None) -> SearchItem:
+    return SearchItem(
+        namespace=tuple(env["namespace"]),
+        key=env["key"],
+        value=env["value"],
+        created_at=env["created_at"],
+        updated_at=env["updated_at"],
+        score=score,
+    )
+
+
+def missing_search_index_error(name: str) -> RuntimeError:
+    return RuntimeError(
+        f"Redis Search index {name!r} does not exist. Call `store.setup()` once "
+        "before using `search(query=...)` on a store with an `index` config."
+    )
 
 
 def item_from_envelope(raw: str) -> Item:
@@ -303,14 +318,4 @@ def resolve_search_items(raws: list[str | None], op: SearchOp) -> list[SearchIte
         candidates.append(env)
     candidates.sort(key=lambda e: (e["created_at"], e["namespace"], e["key"]))
     page = candidates[op.offset : op.offset + op.limit]
-    return [
-        SearchItem(
-            namespace=tuple(e["namespace"]),
-            key=e["key"],
-            value=e["value"],
-            created_at=e["created_at"],
-            updated_at=e["updated_at"],
-            score=None,
-        )
-        for e in page
-    ]
+    return [search_item_from_envelope(e, None) for e in page]

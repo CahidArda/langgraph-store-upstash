@@ -184,6 +184,9 @@ SEARCH.CREATE langgraph_store ON STRING PREFIX 1 store:item: EXISTSOK
   similarity order and scores. `$ann` paging is approximate, so it asks for
   `offset + limit` results and slices client-side. `filter` stays
   client-side, so with a filter it over-fetches (×10, capped at 1000).
+- A missing index and zero hits both come back from the client as `[]`, so
+  on an empty result the store runs `SEARCH.DESCRIBE` and raises if the
+  index does not exist (`setup()` was never run).
 
 ## Deferred / out of scope for this doc
 
